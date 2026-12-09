@@ -886,3 +886,148 @@ def test_distance_histogram_batches_the_labels(tmp_path, monkeypatch):
         rng=0,
     )
     assert sum(drawn) == 7, "an unset batch_size still draws exactly `permutations` rows"
+
+
+# ---------------------------------------------------------------------------
+# Alternate kernels and metrics (the MMD form of the test)
+# ---------------------------------------------------------------------------
+
+
+def _rbf_mmd2(x, y, sigma):
+    """Unbiased MMD^2 with a Gaussian kernel, written out from the definition."""
+    k = lambda a, b: np.exp(-(cdist(a, b) ** 2) / (2 * sigma**2))
+    n1, n2 = len(x), len(y)
+    Kxx, Kyy = k(x, x), k(y, y)
+    np.fill_diagonal(Kxx, 0.0)
+    np.fill_diagonal(Kyy, 0.0)
+    return Kxx.sum() / (n1 * (n1 - 1)) + Kyy.sum() / (n2 * (n2 - 1)) - 2 * k(x, y).mean()
+
+
+def test_kernel_statistic_is_the_mmd():
+    """A kernel passed to pted makes the statistic exactly 2 * MMD^2, scaled by
+    the usual n1*n2/n. The sign matters more than the value: handing the raw
+    similarity to `2c - s - l` would compute MINUS MMD^2, which a one-sided
+    test ranks backwards while a two-sided one still rejects -- so the error
+    would stay hidden until someone asked for the one-sided p-value."""
+    from pted import kernels, pted as pted_test
+
+    rng = np.random.default_rng(0)
+    n1, n2 = 50, 70
+    x, y = rng.standard_normal((n1, 3)), rng.standard_normal((n2, 3)) * 1.3 + 0.2
+    sigma = float(np.median(cdist(np.vstack([x, y]), np.vstack([x, y]))))
+
+    stat, _, _ = pted_test(
+        x, y, permutations=0, return_all=True, rng=0, kernel=kernels.rbf(bandwidth=sigma)
+    )
+    expected = (n1 * n2 / (n1 + n2)) * 2.0 * _rbf_mmd2(x, y, sigma)
+    assert np.isclose(stat, expected, rtol=1e-10), f"{stat} != {expected}"
+    assert stat > 0, "the induced semimetric must keep the statistic pointing up"
+
+
+def test_energy_kernel_alpha_one_is_the_default():
+    """kernels.energy(1.0) induces rho = d, which is what pted does already."""
+    from pted import kernels, pted as pted_test
+
+    rng = np.random.default_rng(1)
+    x, y = rng.standard_normal((30, 2)), rng.standard_normal((40, 2)) + 0.5
+    plain = pted_test(x, y, permutations=0, return_all=True, rng=0)[0]
+    viak = pted_test(x, y, permutations=0, return_all=True, rng=0, kernel=kernels.energy(1.0))[0]
+    assert np.isclose(plain, viak, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "kernel_factory",
+    [lambda k: k.rbf(), lambda k: k.laplace(), lambda k: k.energy(0.5)],
+)
+@pytest.mark.parametrize("n_landmarks", [None, 25])
+def test_kernels_keep_the_pvalue_valid(kernel_factory, n_landmarks):
+    """Any kernel leaves the permutation test exact, with or without landmarks:
+    the p-value is a rank among relabellings of one fixed matrix, so the
+    geometry cannot disturb it. Values near the floor confirm the one-sided
+    direction is right -- a sign flip would push them to 1."""
+    from pted import kernels, pted as pted_test
+
+    rng = np.random.default_rng(4)
+    x = rng.standard_normal((45, 3))
+    y = rng.standard_normal((55, 3)) * 2.0
+    p = pted_test(
+        x,
+        y,
+        permutations=299,
+        rng=0,
+        two_tailed=False,
+        n_landmarks=n_landmarks,
+        kernel=kernel_factory(kernels),
+    )
+    assert 0.0 < p <= 1.0
+    assert p < 0.05, "a 2x spread difference should be detected by every kernel here"
+
+
+def test_metric_replaces_the_distance_entirely():
+    """Tier two: a callable standing in for cdist. Reproducing the Euclidean
+    distance through it must reproduce the default answer exactly."""
+    from pted import pted as pted_test
+
+    rng = np.random.default_rng(5)
+    x, y = rng.standard_normal((30, 4)), rng.standard_normal((40, 4)) + 0.6
+
+    seen = []
+
+    def euclidean(z, columns):
+        seen.append((z.shape, columns.shape))
+        return cdist(z, columns)
+
+    plain = pted_test(x, y, permutations=99, rng=0, return_all=True)
+    custom = pted_test(x, y, permutations=99, rng=0, return_all=True, metric=euclidean)
+    assert np.isclose(plain[0], custom[0], rtol=1e-12)
+    assert np.array_equal(plain[1], custom[1])
+    assert seen and seen[0][0] == (70, 4), "the metric sees the pooled sample, not the labels"
+
+
+def test_metric_shape_is_checked():
+    """A metric that returns the wrong shape fails immediately and says so,
+    rather than producing a plausible number from a misaligned matrix."""
+    from pted import pted as pted_test
+
+    rng = np.random.default_rng(6)
+    x, y = rng.standard_normal((10, 2)), rng.standard_normal((12, 2))
+    with pytest.raises(ValueError, match="one row per pooled point"):
+        pted_test(x, y, permutations=4, rng=0, metric=lambda z, c: cdist(z, c)[:-1])
+
+
+def test_non_radial_kernel_is_rejected():
+    """The elementwise hook can only express kernels that are a function of
+    distance alone. One that is not gives different values at zero distance,
+    which is detectable, so say so instead of silently using the first."""
+    from pted import pted as pted_test
+
+    rng = np.random.default_rng(8)
+    x, y = rng.standard_normal((15, 2)), rng.standard_normal((18, 2))
+    with pytest.raises(ValueError, match="distance alone"):
+        pted_test(x, y, permutations=4, rng=0, kernel=lambda D: D + np.arange(D.shape[1]))
+
+
+def test_kernel_bandwidth_is_validated():
+    """A degenerate sample makes the median heuristic zero; that is a clear
+    error, not a division by zero deep in the kernel."""
+    from pted import kernels, pted as pted_test
+
+    identical = np.zeros((20, 3))
+    with pytest.raises(ValueError, match="median pairwise distance is zero"):
+        pted_test(identical, identical, permutations=4, rng=0, kernel=kernels.rbf())
+    with pytest.raises(ValueError, match="strictly between 0 and 2"):
+        kernels.energy(2.0)
+
+
+def test_diagnostics_accept_the_same_geometry(tmp_path):
+    """The plots take kernel/metric too, so a figure cannot quietly describe
+    Euclidean distance while the test it illustrates used a kernel."""
+    from pted import kernels
+    from pted.utils import containment_pit_plot, distance_histogram
+
+    rng = np.random.default_rng(9)
+    x, y = rng.standard_normal((25, 3)), rng.standard_normal((35, 3)) * 1.5
+    hist, pit = tmp_path / "hist.png", tmp_path / "pit.png"
+    distance_histogram(x, y, str(hist), permutations=4, bins=10, kernel=kernels.rbf(), rng=0)
+    containment_pit_plot(x, y, str(pit), kernel=kernels.rbf(), rng=0)
+    assert hist.exists() and pit.exists()

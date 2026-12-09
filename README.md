@@ -333,6 +333,8 @@ def pted(
     prog_bar: bool = False,
     batch_size: Optional[int] = None,
     rng=None,
+    kernel: Optional[Callable] = None,
+    metric: Optional[Callable] = None,
 ) -> Union[float, tuple[float, np.ndarray, float]]:
 ```
 
@@ -345,6 +347,8 @@ def pted(
 * **prog_bar** *(bool)*: if True, show a progress bar to track the progress of permutation tests. Default is False.
 * **batch_size** *(Optional[int])*: number of permutations evaluated per matrix product. Larger values are faster (especially on GPU) at `O(batch_size * n)` extra memory. None picks the largest size that keeps the batch-scaling tensors within 1 GiB and bounds one batch's matrix product, so a run cannot allocate unboundedly whatever the sample shape.
 * **rng**: seed, `np.random.Generator`, or None to draw from the global numpy state, so `np.random.seed` still controls reproducibility.
+* **kernel** *(Optional[Callable])*: a positive-definite kernel `k(d)` of the distances, applied elementwise. This turns the test into MMD with that kernel — same exactness, same landmarks, different geometry. See [Kernels and MMD](#kernels-and-mmd). `pted.kernels` has ready ones; None keeps the Euclidean energy distance.
+* **metric** *(Optional[Callable])*: `f(z, z_columns) -> (n, m)`, replacing Euclidean distance outright. Must return a semimetric. See [Kernels and MMD](#kernels-and-mmd).
 
 ### Coverage test
 
@@ -363,6 +367,8 @@ def pted_coverage_test(
     prog_bar: bool = False,
     batch_size: Optional[int] = None,
     rng=None,
+    kernel: Optional[Callable] = None,
+    metric: Optional[Callable] = None,
 ) -> Union[float, tuple[np.ndarray, np.ndarray, float]]:
 ```
 
@@ -380,6 +386,88 @@ def pted_coverage_test(
 * **prog_bar** *(bool)*: if True, show a progress bar to track the progress of simulations. Default is False.
 * **batch_size** *(Optional[int])*: number of permutations evaluated per matrix product. Larger values are faster (especially on GPU) at `O(batch_size * n)` extra memory. None picks the largest size that keeps the batch-scaling tensors within 1 GiB and bounds one batch's matrix product, so a run cannot allocate unboundedly whatever the sample shape.
 * **rng**: seed, `np.random.Generator`, or None to draw from the global numpy state, so `np.random.seed` still controls reproducibility.
+* **kernel** *(Optional[Callable])*: a positive-definite kernel `k(d)` of the distances, applied elementwise. This turns the test into MMD with that kernel — same exactness, same landmarks, different geometry. See [Kernels and MMD](#kernels-and-mmd). `pted.kernels` has ready ones; None keeps the Euclidean energy distance.
+* **metric** *(Optional[Callable])*: `f(z, z_columns) -> (n, m)`, replacing Euclidean distance outright. Must return a semimetric. See [Kernels and MMD](#kernels-and-mmd).
+
+## Kernels and MMD
+
+The energy distance is already a maximum mean discrepancy — MMD with one
+particular kernel ([Sejdinovic et al.
+2013](https://arxiv.org/abs/1207.6076)). So PTED generalises to a kernel
+two-sample test for free: pass a kernel and everything else — the permutation
+subgroup, the landmarks, the exactness of the p-value — stays exactly as it is.
+
+```python
+from pted import pted, kernels
+
+pted(x, y, kernel=kernels.rbf())              # bandwidth = median pairwise distance
+pted(x, y, kernel=kernels.rbf(bandwidth=2.0))
+pted(x, y, kernel=kernels.laplace())
+pted(x, y, kernel=kernels.energy(alpha=0.5))  # the d^alpha energy family
+```
+
+### Pass a kernel, not a distance
+
+`kernel` takes the **similarity** `k(d)`, and PTED converts it internally to the
+semimetric it induces, `2(k(0) - k(d))`.
+
+This is not a formality. MMD² is `k_xx + k_yy - 2·k_xy` and the energy distance
+is `2·rho_xy - rho_xx - rho_yy` — the *same quantity with opposite signs*.
+Handing the raw similarity straight to the statistic would compute **minus**
+MMD², which ranks every permutation backwards. A one-sided test would then
+reject when the samples agree; a two-sided test would still reject, so the
+mistake would stay invisible until someone set `two_tailed=False`. Supplying
+`k` and letting PTED do the conversion means the sign is never yours to get
+wrong.
+
+A consequence worth knowing: the reported statistic becomes
+`2·(n1·n2/n)·MMD²`, not an energy distance. The p-value is unaffected — it is a
+rank — but the number means something different.
+
+### Choosing a kernel
+
+**Validity is unconditional.** The permutation test is exact for any statistic
+computed from the pooled sample and the labels, so no kernel can break the
+false-positive rate. **Power is entirely yours to lose.** Measured over 250
+trials at n = 40 vs 50:
+
+| alternative | `kernel=rbf()` | plain energy distance |
+|---|---|---|
+| null (target ≈ 0.047) | 0.052 | 0.048 |
+| mean shift 0.5 | 0.936 | 0.948 |
+| spread × 1.6 | **0.844** | 0.644 |
+
+Bandwidth is the live knob. Far below the typical distance every pair saturates;
+far above it, `2(1 - exp(-d²/2s²))` tends to `d²/s²`, and the energy distance of
+a *squared* distance is exactly `2‖mean_x - mean_y‖²` — a test of means only,
+blind to spread or shape. At 20 × the median bandwidth, power against the
+spread alternative above collapses from 0.844 to 0.028 while calibration stays
+perfect. The default median heuristic is the usual starting point.
+
+If you set a bandwidth from the data yourself, derive it from the **pooled**
+sample. A bandwidth read off the labelled groups and then frozen across
+permutations breaks exchangeability and silently invalidates the test.
+
+### Custom distances
+
+`kernel` can only express kernels that depend on distance alone — radial ones
+such as RBF and Laplace. Anything else (polynomial, linear, a learned
+embedding, a distance on objects that are not vectors) goes through `metric`,
+which replaces the distance computation entirely:
+
+```python
+pted(x, y, metric=lambda z, columns: my_distance(z, columns))   # -> (n, m)
+```
+
+It must return a **semimetric**, so a general kernel `k` goes in as
+`k(a,a) + k(b,b) - 2·k(a,b)`. PTED checks the shape and refuses a mismatch. The
+callable is handed the pooled sample and never the labels, which is what keeps
+the p-value exact whatever it computes. The two compose: a custom metric first,
+the kernel on top of it.
+
+The diagnostic plots (`distance_histogram`, `containment_pit_plot`) take
+`kernel` and `metric` too — pass whatever the test used, or the figure will
+describe a different geometry than the test it illustrates.
 
 ## GPU Compatibility
 

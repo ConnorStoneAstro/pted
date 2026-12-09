@@ -180,6 +180,23 @@ def _log(a, backend: str):
     return np.log(a)
 
 
+def _exp(a, backend: str):
+    if backend == "torch":
+        return torch.exp(a)
+    if backend == "jax":
+        return jnp.exp(a)
+    return np.exp(a)
+
+
+def _median(a, backend: str) -> float:
+    """Median of every entry, as a plain float -- one scalar, so no device cost."""
+    if backend == "torch":
+        return float(torch.median(a))
+    if backend == "jax":
+        return float(jnp.median(a))
+    return float(np.median(a))
+
+
 def _index_like(idx, ref, backend: str):
     """Move an integer index array onto the device of ``ref``."""
     if backend == "torch":
@@ -387,6 +404,57 @@ def _landmark_columns(z, alloc: dict, backend: str):
     if alloc["regime"] == "full":
         return z
     return z[_index_like(alloc["landmarks"], z, backend)]
+
+
+def _self_pair_rows(alloc: dict, n: int):
+    """The pooled point each matrix column was measured against.
+
+    Column ``k`` holds distances to that point, so ``D[rows[k], k]`` is the
+    entry pairing it with itself -- zero distance, and excluded from every
+    pair count.
+    """
+    return np.arange(n) if alloc["regime"] == "full" else alloc["landmarks"]
+
+
+def _apply_kernel(D, kernel, self_pair_rows, backend: str):
+    """Replace distances with the semimetric a positive-definite kernel induces.
+
+    MMD and the energy distance are one statistic read with opposite signs:
+    MMD^2 is ``k_xx + k_yy - 2 k_xy`` while the energy distance is
+    ``2 rho_xy - rho_xx - rho_yy``. Passing a similarity straight in would
+    therefore compute *minus* MMD^2 -- which a one-sided test ranks exactly
+    backwards, and which a two-sided test still rejects, so the mistake would
+    not show up until someone asked for the one-sided p-value.
+
+    Converting first removes the trap. A kernel ``k`` induces the semimetric
+
+        rho(a, b) = k(a, a) + k(b, b) - 2 k(a, b) = 2 (k(0) - k(d))
+
+    for a kernel that depends only on distance, and the energy distance of
+    ``rho`` is ``2 * MMD^2`` of ``k`` (Sejdinovic et al. 2013). Same ordering
+    of the permutations, same p-value, correct sign, and every other part of
+    the machinery -- landmarks, centring, the subgroup -- is untouched.
+
+    ``k(0)`` is read off the self-pair entries instead of a second call, so a
+    kernel that takes its bandwidth from the data settles on one bandwidth.
+    """
+    K = kernel(D)
+    columns = np.arange(len(self_pair_rows))
+    at_zero = _to_numpy(
+        K[_index_like(self_pair_rows, K, backend), _index_like(columns, K, backend)],
+        backend,
+    )
+    k0 = float(at_zero.flat[0])
+    spread = float(np.ptp(at_zero))
+    if spread > 1e-6 * max(abs(k0), 1.0):
+        raise ValueError(
+            "kernel must depend on distance alone: it has to return one value "
+            f"for every zero distance, but k(0) varied by {spread:.3g} across "
+            "the self-pairs. A kernel that is not radial -- polynomial, linear, "
+            "anything on raw coordinates -- needs `metric` instead, returning "
+            "the induced semimetric k(a,a) + k(b,b) - 2 k(a,b) directly."
+        )
+    return 2.0 * (k0 - K)
 
 
 def _warn_reference_size(alloc: dict, permutations: int) -> None:
@@ -851,10 +919,10 @@ def _prepare_containment(D, alloc: dict, backend: str, x_is_small: bool) -> dict
     m = n if full else len(alloc["landmarks"])
     # y is whichever group x is not.
     n_y = alloc["n_large"] if x_is_small else alloc["n_small"]
+    self_pair_rows = _self_pair_rows(alloc, n)
     if full:  # every point is a column, so every y point is one
-        self_pair_rows, n_y_landmarks = np.arange(n), n_y
+        n_y_landmarks = n_y
     else:
-        self_pair_rows = alloc["landmarks"]
         n_y_landmarks = alloc["n_large_landmarks"] if x_is_small else alloc["n_small_landmarks"]
     if n_y_landmarks < 1:
         raise ValueError(
@@ -918,6 +986,8 @@ def permutation_energy_test(
     batch_size: Optional[int] = None,
     rng=None,
     containment: bool = False,
+    kernel=None,
+    metric=None,
 ) -> tuple[float, np.ndarray]:
     """Observed statistic and its permutation distribution.
 
@@ -955,6 +1025,18 @@ def permutation_energy_test(
             cannot allocate unboundedly whatever the sample shape.
         rng: seed, ``np.random.Generator``, or None to draw from the global
             numpy state (so ``np.random.seed`` still applies).
+        kernel (Optional[Callable]): a positive-definite kernel ``k(d)`` of
+            the distances, applied elementwise, turning the test into MMD with
+            that kernel. Pass the *similarity* -- ``pted.kernels`` has ready
+            ones -- not a distance: the semimetric it induces is formed here,
+            which is what keeps the one-sided p-value pointing the right way.
+            Only kernels that depend on distance alone (radial: RBF, Laplace)
+            can be written this way; see ``metric`` for the rest.
+        metric (Optional[Callable]): ``f(z, z_columns) -> (n, m)``, replacing
+            the Euclidean distance entirely. Must return a semimetric, so a
+            general kernel goes in as ``k(a,a) + k(b,b) - 2 k(a,b)``. It sees
+            only the pooled sample, never the labels, which is what keeps the
+            permutation test exact whatever it computes.
 
     Returns
     -------
@@ -965,11 +1047,13 @@ def permutation_energy_test(
         (``reference_size - 1`` entries) and the resulting p-value is exact
         rather than sampled.
     """
-    prep, alloc, rng = _prepare_test(x, y, n_landmarks, rng, containment)
+    prep, alloc, rng = _prepare_test(x, y, n_landmarks, rng, containment, kernel, metric)
     return _permutation_distribution(prep, alloc, permutations, prog_bar, batch_size, rng)
 
 
-def _prepare_test(x, y, n_landmarks: Optional[int], rng, containment: bool):
+def _prepare_test(
+    x, y, n_landmarks: Optional[int], rng, containment: bool, kernel=None, metric=None
+):
     """Everything that does not depend on the permutations.
 
     Validates the samples, picks the landmarks, builds the distance matrix and
@@ -977,6 +1061,11 @@ def _prepare_test(x, y, n_landmarks: Optional[int], rng, containment: bool):
     distance matrix is ``O(n * m * d)``. Split out from the permutation loop so
     that a caller wanting both a test and a diagnostic built from the *same*
     landmarks pays for it once; see :func:`containment_pit_plot`.
+
+    ``kernel`` and ``metric`` redefine the geometry; see
+    :func:`permutation_energy_test`. They compose, a custom metric first and
+    the kernel on top of it, and both are applied here -- before any label is
+    looked at -- so neither can disturb the permutation argument.
 
     Returns ``(prep, alloc, rng)``. The generator is the coerced one, already
     advanced past the landmark draw, so passing it on continues the stream.
@@ -1002,7 +1091,18 @@ def _prepare_test(x, y, n_landmarks: Optional[int], rng, containment: bool):
     rng = _as_rng(rng)
     alloc = _allocate(n1, n2, m, rng)
 
-    dmatrix = _cdist(z, _landmark_columns(z, alloc, backend), backend)
+    columns = _landmark_columns(z, alloc, backend)
+    if metric is None:
+        dmatrix = _cdist(z, columns, backend)
+    else:
+        dmatrix = metric(z, columns)
+        if tuple(dmatrix.shape) != (n, len(columns)):
+            raise ValueError(
+                "metric must return one row per pooled point and one column per "
+                f"landmark, so shape {(n, len(columns))}, got {tuple(dmatrix.shape)}"
+            )
+    if kernel is not None:
+        dmatrix = _apply_kernel(dmatrix, kernel, _self_pair_rows(alloc, n), backend)
     assert _all_finite(dmatrix, backend), (
         "Distance matrix contains NaN or Inf! Consider normalizing values to be "
         "more stable (i.e. z-score norm)."
@@ -1362,6 +1462,8 @@ def containment_pit_plot(
     confidence: float = 0.95,
     threshold: float = 0.05,
     n_landmarks: Optional[int] = None,
+    kernel=None,
+    metric=None,
     rng=None,
 ):
     """Diagnostic plot for :func:`pted.pted_containment_test`.
@@ -1399,9 +1501,11 @@ def containment_pit_plot(
         confidence (float): simultaneous level for the upper bound.
         threshold (float): where to draw the vertical marker.
         n_landmarks: as for :func:`pted.pted_containment_test`.
+        kernel, metric: as for :func:`pted.pted`. Pass whatever the test was
+            given, or the figure describes a different geometry than the test.
         rng: seed, ``np.random.Generator``, or None. Only picks the landmarks.
     """
-    prep, _, _ = _prepare_test(x, y, n_landmarks, rng, containment=True)
+    prep, _, _ = _prepare_test(x, y, n_landmarks, rng, True, kernel, metric)
     _draw_containment_pit(prep, saveto, confidence, threshold)
 
 
@@ -1600,6 +1704,8 @@ def distance_histogram(
     bins: int = 50,
     n_landmarks: Optional[int] = None,
     batch_size: Optional[int] = None,
+    kernel=None,
+    metric=None,
     rng=None,
 ):
     """Diagnostic plot for :func:`pted.pted`: *where* the two samples differ.
@@ -1643,9 +1749,11 @@ def distance_histogram(
         batch_size (Optional[int]): relabellings drawn per batch, bounding the
             ``O(batch_size * n)`` label block. None reuses the size the
             statistic chose for itself.
+        kernel, metric: as for :func:`pted.pted`. Pass whatever the test was
+            given, or the figure describes a different geometry than the test.
         rng: seed, ``np.random.Generator``, or None.
     """
-    prep, alloc, rng = _prepare_test(x, y, n_landmarks, rng, containment=False)
+    prep, alloc, rng = _prepare_test(x, y, n_landmarks, rng, False, kernel, metric)
     _draw_distance_histogram(prep, alloc, len(x), saveto, permutations, bins, batch_size, rng)
 
 
