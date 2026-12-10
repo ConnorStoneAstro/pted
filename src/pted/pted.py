@@ -7,6 +7,7 @@ from .utils import (
     _prepare_test,
     _permutation_distribution,
     _draw_containment_pit,
+    _draw_distance_histogram,
     _as_rng,
     two_tailed_p,
     confidence_alert,
@@ -27,6 +28,11 @@ def pted(
     prog_bar: bool = False,
     batch_size: Optional[int] = None,
     rng=None,
+    distance_histogram: Optional[str] = None,
+    distance_permutations: int = 200,
+    distance_bins: int = 50,
+    kernel=None,
+    metric=None,
 ) -> Union[float, tuple[float, np.ndarray, float]]:
     """
     Two sample null hypothesis test using a permutation test on the energy
@@ -109,6 +115,31 @@ def pted(
             batch to a few million elements.
         rng: seed, ``np.random.Generator``, or None to draw from the global
             numpy state, so ``np.random.seed`` still controls reproducibility.
+        distance_histogram (Optional[str]): if given, the path to save a
+            diagnostic plot of the three pairwise-distance distributions the
+            energy distance is built from, against a permuted null band. Shows
+            *where* two samples differ, not just that they do. See
+            :func:`pted.utils.distance_histogram`.
+        distance_permutations (int): relabellings behind that plot's null
+            band; 0 omits the band. Each costs a pass over the distance
+            matrix, so this is far smaller than ``permutations``.
+        distance_bins (int): histogram bins for that plot.
+        kernel (Optional[Callable]): a positive-definite kernel ``k(d)`` of
+            the distances, which turns this into an MMD test with that kernel
+            -- same exactness, same landmarks, different geometry.
+            ``pted.kernels`` supplies ready ones (``rbf``, ``laplace``,
+            ``energy``); None keeps the Euclidean energy distance. Pass the
+            *similarity*, not a distance: MMD and the energy distance are one
+            statistic with opposite signs, so the semimetric ``2(k(0) - k(d))``
+            is formed internally, which is what keeps a one-sided p-value
+            pointing the right way. Only radial kernels fit here; see
+            ``metric``.
+        metric (Optional[Callable]): ``f(z, z_columns) -> (n, m)``, replacing
+            Euclidean distance outright -- a non-radial kernel, a learned
+            embedding, a distance on objects that are not vectors. Must return
+            a semimetric, so a general kernel ``k`` goes in as
+            ``k(a,a) + k(b,b) - 2 k(a,b)``. It is handed the pooled sample and
+            never the labels, so whatever it computes, the p-value stays exact.
 
     Note
     ----
@@ -156,15 +187,22 @@ def pted(
 
     # A landmark count covering the whole pooled sample lands in the exact
     # full-matrix regime, so there is no separate branch for it here.
-    test, permute = _energy_test(
-        x,
-        y,
-        permutations=permutations,
-        n_landmarks=n_landmarks,
-        prog_bar=prog_bar,
-        batch_size=batch_size,
-        rng=rng,
-    )
+    # Prepared once and used twice, so the diagnostic shows the same landmarks
+    # and the same distance matrix the statistic was computed from.
+    prep, alloc, rng = _prepare_test(x, y, n_landmarks, rng, False, kernel, metric)
+    test, permute = _permutation_distribution(prep, alloc, permutations, prog_bar, batch_size, rng)
+
+    if distance_histogram is not None:
+        _draw_distance_histogram(
+            prep,
+            alloc,
+            len(x),
+            distance_histogram,
+            distance_permutations,
+            distance_bins,
+            batch_size,
+            rng,
+        )
 
     # Compute p-value. The null set is `permutations` random draws, or the
     # whole permutation subgroup when that is smaller, so count what came back
@@ -195,6 +233,8 @@ def pted_containment_test(
     pit_plot: Optional[str] = None,
     pit_confidence: float = 0.95,
     pit_threshold: float = 0.05,
+    kernel=None,
+    metric=None,
 ) -> Union[float, tuple[float, np.ndarray, float]]:
     """
     One-sided test of whether ``y`` covers ``x``.
@@ -265,6 +305,22 @@ def pted_containment_test(
         pit_threshold (float): where the plot draws its vertical marker;
             x points left of it are more peripheral than all but that fraction
             of y. Default 0.05.
+        kernel (Optional[Callable]): a positive-definite kernel ``k(d)`` of
+            the distances, which turns this into an MMD test with that kernel
+            -- same exactness, same landmarks, different geometry.
+            ``pted.kernels`` supplies ready ones (``rbf``, ``laplace``,
+            ``energy``); None keeps the Euclidean energy distance. Pass the
+            *similarity*, not a distance: MMD and the energy distance are one
+            statistic with opposite signs, so the semimetric ``2(k(0) - k(d))``
+            is formed internally, which is what keeps a one-sided p-value
+            pointing the right way. Only radial kernels fit here; see
+            ``metric``.
+        metric (Optional[Callable]): ``f(z, z_columns) -> (n, m)``, replacing
+            Euclidean distance outright -- a non-radial kernel, a learned
+            embedding, a distance on objects that are not vectors. Must return
+            a semimetric, so a general kernel ``k`` goes in as
+            ``k(a,a) + k(b,b) - 2 k(a,b)``. It is handed the pooled sample and
+            never the labels, so whatever it computes, the p-value stays exact.
 
     Note
     ----
@@ -299,7 +355,7 @@ def pted_containment_test(
 
     # Prepared once and used twice: the plot describes the same landmarks and
     # the same distance matrix the statistic was computed from.
-    prep, alloc, rng = _prepare_test(x, y, n_landmarks, rng, containment=True)
+    prep, alloc, rng = _prepare_test(x, y, n_landmarks, rng, True, kernel, metric)
     test, permute = _permutation_distribution(prep, alloc, permutations, prog_bar, batch_size, rng)
 
     if pit_plot is not None:
@@ -327,6 +383,8 @@ def pted_coverage_test(
     prog_bar: bool = False,
     batch_size: Optional[int] = None,
     rng=None,
+    kernel=None,
+    metric=None,
 ) -> Union[float, tuple[np.ndarray, np.ndarray, float]]:
     """
     Coverage test using a permutation test on the energy distance (Euclidean).
@@ -410,6 +468,22 @@ def pted_coverage_test(
             batch to a few million elements.
         rng: seed, ``np.random.Generator``, or None to draw from the global
             numpy state, so ``np.random.seed`` still controls reproducibility.
+        kernel (Optional[Callable]): a positive-definite kernel ``k(d)`` of
+            the distances, which turns this into an MMD test with that kernel
+            -- same exactness, same landmarks, different geometry.
+            ``pted.kernels`` supplies ready ones (``rbf``, ``laplace``,
+            ``energy``); None keeps the Euclidean energy distance. Pass the
+            *similarity*, not a distance: MMD and the energy distance are one
+            statistic with opposite signs, so the semimetric ``2(k(0) - k(d))``
+            is formed internally, which is what keeps a one-sided p-value
+            pointing the right way. Only radial kernels fit here; see
+            ``metric``.
+        metric (Optional[Callable]): ``f(z, z_columns) -> (n, m)``, replacing
+            Euclidean distance outright -- a non-radial kernel, a learned
+            embedding, a distance on objects that are not vectors. Must return
+            a semimetric, so a general kernel ``k`` goes in as
+            ``k(a,a) + k(b,b) - 2 k(a,b)``. It is handed the pooled sample and
+            never the labels, so whatever it computes, the p-value stays exact.
 
     Note
     ----
@@ -473,6 +547,8 @@ def pted_coverage_test(
             n_landmarks=n_landmarks,
             batch_size=batch_size,
             rng=rng,
+            kernel=kernel,
+            metric=metric,
         )
         test_stats.append(test)
         permute_stats.append(permute)

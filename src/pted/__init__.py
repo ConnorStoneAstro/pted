@@ -1,3 +1,4 @@
+from . import kernels
 from .pted import pted, pted_coverage_test, pted_containment_test
 from .tests import test
 from .utils import hdp_coverage_test
@@ -8,6 +9,7 @@ __email__ = "connorstone628@gmail.com"
 
 __all__ = [
     "pted",
+    "kernels",
     "pted_coverage_test",
     "pted_containment_test",
     "hdp_coverage_test",
